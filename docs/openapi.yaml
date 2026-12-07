@@ -1,0 +1,278 @@
+openapi: 3.0.3
+info:
+  title: Review Sentiment Classification Service API
+  version: 1.0.0
+  description: |
+    Сервис-обёртка для автоматической классификации тональности отзывов интернет-магазина
+    и оперативной маршрутизации критических жалоб в службу качества.
+
+    **Ключевые особенности:**
+    - Маскирование персональных данных (ФИО, телефоны, email) до записи в логи (152-ФЗ).
+    - Разделение базовой тональности ML-модели (`positive` / `negative`) и бизнес-правил выделения статуса `critical`.
+    - Контролируемая деградация при недоступности или таймауте (> 3 с) ML-модели со статусом `unclassified`.
+    - Внешняя конфигурация через переменные окружения (ENV) и экспорт метрик работы сервиса.
+
+    **Связь с требованиями ПР-2:** `FR-01`–`FR-06`, `NFR-01`–`NFR-04`.
+  contact:
+    name: Команда разработки (Вариант 1)
+    email: dev-reviews@shop-example.ru
+
+servers:
+  - url: https://api.reviews.shop-example.ru
+    description: Production environment
+  - url: https://api.reviews.staging.shop-example.ru
+    description: Staging environment
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: Classification
+    description: Классификация отзывов и маршрутизация критических обращений
+  - name: Observability
+    description: Метрики производительности, статистики классов и проверка доступности
+
+security:
+  - ApiKeyAuth: []
+
+paths:
+  /api/v1/reviews/classify:
+    post:
+      tags:
+        - Classification
+      summary: Классифицировать отзыв покупателя
+      description: |
+        Принимает текст отзыва и оценку покупателя (1–5 звёзд), выполняет валидацию и маскирование ПДн,
+        получает базовую тональность от ML-модели, применяет бизнес-правила определения критичности
+        и при статусе `critical` инициирует передачу тикета в службу качества.
+
+        **Связь с требованиями:** `FR-01`, `FR-02`, `FR-03`, `FR-04`, `FR-05`, `FR-06`.
+
+        **Сценарии работы:**
+        - **Happy path (`UC-01`):** модель ответила за <= 3 сек -> возвращается итоговый статус (`positive`, `negative`, `critical`).
+        - **Fallback (`FR-05`):** модель недоступна или превышен таймаут 3 сек -> возвращается контролируемый ответ со статусом `unclassified`.
+        - **Ошибка валидации (`UC-02`, `FR-06`):** пустой текст, `null` или оценка вне диапазона 1–5 -> HTTP `400 Bad Request`.
+      operationId: classifyReview
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClassifyReviewRequest'
+            examples:
+              criticalWithPii:
+                summary: Критический отзыв с персональными данными (брак + 1 звезда)
+                value:
+                  review_id: "REV-2026-000123"
+                  rating: 1
+                  text: "Товар ужасный, сломался через день! Брак. Иван, +7-999-123-45-67"
+              positiveReview:
+                summary: Позитивный отзыв
+                value:
+                  review_id: "REV-2026-000124"
+                  rating: 5
+                  text: "Отличная доставка, всё работает исправно, рекомендую!"
+              invalidEmptyText:
+                summary: Некорректный запрос (пустой текст)
+                value:
+                  review_id: "REV-2026-000125"
+                  rating: 2
+                  text: ""
+      responses:
+        '200':
+          description: |
+            Запрос обработан. Возвращается итоговый статус классификации (`positive`, `negative`, `critical`)
+            либо контролируемый fallback-статус `unclassified` при таймауте/недоступности ML-модели (`FR-05`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClassifyReviewResponse'
+              examples:
+                criticalResult:
+                  summary: Результат для критического отзыва
+                  value:
+                    review_id: "REV-2026-000123"
+                    model_sentiment: "negative"
+                    status: "critical"
+                    routed_to_quality: true
+                    processing_time_ms: 42
+                fallbackResult:
+                  summary: Контролируемая деградация при таймауте модели (FR-05)
+                  value:
+                    review_id: "REV-2026-000126"
+                    model_sentiment: null
+                    status: "unclassified"
+                    routed_to_quality: false
+                    processing_time_ms: 3005
+        '400':
+          description: Ошибка валидации входных данных (`FR-06`, `UC-02`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: "INVALID_INPUT"
+                message: "Field 'text' must not be empty and 'rating' must be between 1 and 5"
+                review_id: "REV-2026-000125"
+        '401':
+          description: Отсутствует или недействителен ключ аутентификации API
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: "UNAUTHORIZED"
+                message: "Missing or invalid X-API-Key header"
+                review_id: null
+        '500':
+          description: Непредвиденная внутренняя ошибка сервера (`NFR-03`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                code: "INTERNAL_ERROR"
+                message: "Unexpected internal error occurred"
+                review_id: "REV-2026-000127"
+
+  /metrics:
+    get:
+      tags:
+        - Observability
+      summary: Экспорт метрик работы сервиса
+      description: |
+        Возвращает счётчики обработанных отзывов в разрезе статусов (`positive`, `negative`, `critical`, `unclassified`),
+        счётчики ошибок и гистограмму времени ответа (`NFR-04`, `UC-03`).
+      operationId: getMetrics
+      security: []
+      responses:
+        '200':
+          description: Метрики в текстовом формате экспозиции
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP review_classify_requests_total Total number of processed reviews
+                # TYPE review_classify_requests_total counter
+                review_classify_requests_total{status="positive"} 6420
+                review_classify_requests_total{status="negative"} 2110
+                review_classify_requests_total{status="critical"} 1455
+                review_classify_requests_total{status="unclassified"} 15
+                # HELP review_classify_duration_seconds Classification request latency
+                # TYPE review_classify_duration_seconds histogram
+                review_classify_duration_seconds_bucket{le="0.1"} 9510
+                review_classify_duration_seconds_bucket{le="0.2"} 9960
+
+  /health:
+    get:
+      tags:
+        - Observability
+      summary: Проверка работоспособности сервиса (Health Check)
+      description: Проверяет, что процесс сервиса запущен и готов принимать HTTP-запросы.
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: Сервис работает штатно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: "UP"
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Ключ аутентификации внешней системы отзывов интернет-магазина.
+
+  schemas:
+    ClassifyReviewRequest:
+      type: object
+      required:
+        - review_id
+        - rating
+        - text
+      properties:
+        review_id:
+          type: string
+          description: Уникальный идентификатор отзыва в системе интернет-магазина
+          minLength: 1
+          maxLength: 64
+          example: "REV-2026-000123"
+        rating:
+          type: integer
+          description: Оценка товара покупателем по шкале от 1 до 5 звёзд
+          minimum: 1
+          maximum: 5
+          example: 1
+        text:
+          type: string
+          description: Текстовый комментарий покупателя
+          minLength: 1
+          maxLength: 5000
+          example: "Товар ужасный, сломался через день! Иван, +7-999-123-45-67"
+
+    ClassifyReviewResponse:
+      type: object
+      required:
+        - review_id
+        - status
+        - routed_to_quality
+        - processing_time_ms
+      properties:
+        review_id:
+          type: string
+          description: Идентификатор обработанного отзыва
+          example: "REV-2026-000123"
+        model_sentiment:
+          type: string
+          nullable: true
+          enum:
+            - positive
+            - negative
+            - null
+          description: Базовая тональность от ML-модели (`null`, если сработал fallback `unclassified`)
+          example: "negative"
+        status:
+          type: string
+          enum:
+            - positive
+            - negative
+            - critical
+            - unclassified
+          description: Итоговый бизнес-статус отзыва после применения правил сервиса-обёртки
+          example: "critical"
+        routed_to_quality:
+          type: boolean
+          description: Флаг отправки тикета по критическому отзыву в службу качества
+          example: true
+        processing_time_ms:
+          type: integer
+          description: Время обработки запроса в миллисекундах
+          example: 42
+
+    ErrorResponse:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          description: Машиночитаемый код ошибки
+          example: "INVALID_INPUT"
+        message:
+          type: string
+          description: Человекочитаемое описание причины ошибки
+          example: "Field 'text' must not be empty"
+        review_id:
+          type: string
+          nullable: true
+          description: Идентификатор отзыва (если удалось извлечь из запроса)
+          example: "REV-2026-000125"
