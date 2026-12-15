@@ -5,6 +5,14 @@
 ## Структура проекта
 ```text
 review-classifier/
+├── docs/
+│   ├── c4-component.md
+│   ├── c4-container.md
+│   ├── layered-architecture.md
+│   ├── openapi.yaml
+│   ├── PR1.xlsx
+│   ├── PR2.xlsx
+│   └── rationale.md
 ├── src/
 │   ├── main/java/com/innopolis/reviewclassifier/
 │   │   ├── Main.java                                      # Точка входа, DI, загрузка ENV, старт HttpServer
@@ -20,6 +28,7 @@ review-classifier/
 │       │   └── ClassifyReviewUseCaseTest.java             # Unit-тесты бизнес-логики с моками/заглушками (FIRST)
 │       └── integration/
 │           └── ReviewApiIntegrationTest.java              # Интеграционные тесты HTTP API + проверка файла логов
+├── CHANGELOG.md
 └── README.md
 ```
 
